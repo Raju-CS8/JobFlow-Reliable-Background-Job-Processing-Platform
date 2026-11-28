@@ -1,341 +1,122 @@
-"""Tests for worker execution and concurrency."""
+"""Worker tests (in-process): retries end to end, crash recovery, graceful shutdown."""
 
-import pytest
-from datetime import datetime, timedelta
-from uuid import uuid4
-from sqlalchemy.orm import Session
-from sqlalchemy import delete
+import threading
+import time
 
-from jobflow.domain.job import Job, JobStatus, Priority
-from jobflow.repository.postgres_repo import PostgresJobRepository
-from jobflow.worker.job_executor import JobExecutor
-from jobflow.domain.exceptions import PermanentError, RetryableError
-from jobflow.db.database import SessionLocal, init_db, drop_db
-from jobflow.db.models import JobAttempt, Job as JobModel
+from jobflow.domain.job import Priority
+from jobflow.domain.retry import RetryPolicy
+from jobflow.processors.registry import build_default_registry
+from jobflow.worker.worker import Worker, WorkerConfig
+from tests.helpers import add_job, attempt_rows, expire_lease, job_row, query, wait_until
 
-
-@pytest.fixture(scope="session", autouse=True)
-def setup_test_db():
-    """Initialize test database before running tests."""
-    init_db()
-    yield
+CONFIG = WorkerConfig(
+    lease_seconds=5.0,
+    heartbeat_interval_seconds=0.5,
+    job_timeout_seconds=30.0,
+    poll_interval_seconds=0.05,
+    reaper_interval_seconds=0.1,
+    retry_policy=RetryPolicy(base_seconds=0.05, max_seconds=0.05, jitter=False),
+)
 
 
-@pytest.fixture
-def session() -> Session:
-    """Provide a fresh database session for each test with cleanup."""
-    session = SessionLocal()
-    yield session
-    
-    # Clean up after test: delete all jobs and attempts
-    session.execute(delete(JobAttempt))
-    session.execute(delete(JobModel))
-    session.commit()
-    session.close()
+def make_worker(repo, worker_id="test-worker"):
+    return Worker(repo=repo, registry=build_default_registry(), config=CONFIG, worker_id=worker_id)
 
 
-@pytest.fixture
-def repo(session: Session) -> PostgresJobRepository:
-    """Provide a repository for each test."""
-    return PostgresJobRepository(session)
+def drain(worker, timeout=10.0):
+    """Run until nothing is runnable *and* nothing is waiting to retry."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if worker.run_once() is None:
+            pending = query(
+                "SELECT count(*) AS n FROM jobs WHERE status IN ('PENDING','RETRYING','RUNNING')"
+            )[0]["n"]
+            if pending == 0:
+                return
+            time.sleep(0.02)
+    raise AssertionError("queue did not drain in time")
 
 
-class TestJobExecutor:
-    """Test job execution logic."""
-    
-    def test_execute_order_reconciliation_success(self, repo):
-        """Test successful order reconciliation execution."""
-        # Create and claim a job
-        job = Job.create(
-            job_type="order_reconciliation",
-            payload={
-                "orders": [
-                    {
-                        "order_id": "ORD-1",
-                        "amount": 49.99,
-                        "currency": "INR",
-                        "status": "PAID",
-                    }
-                ]
-            },
-        )
-        repo.save(job)
-        
-        now = datetime.utcnow()
-        job.transition_to_running("test-worker", now)
-        repo.save(job)
-        
-        # Execute
-        executor = JobExecutor(repo)
-        executor.execute(job, "test-worker")
-        
-        # Verify result
-        updated_job = repo.get_by_id(job.id)
-        assert updated_job.status == JobStatus.COMPLETED
-        assert updated_job.result is not None
-        assert updated_job.result["valid_count"] == 1
-    
-    def test_execute_permanent_error_does_not_retry(self, repo):
-        """Test that permanent errors mark job FAILED immediately."""
-        # Job with malformed payload
-        job = Job.create(
-            job_type="order_reconciliation",
-            payload={"invalid": "structure"},  # Missing 'orders'
-        )
-        repo.save(job)
-        
-        now = datetime.utcnow()
-        job.transition_to_running("test-worker", now)
-        repo.save(job)
-        
-        # Execute
-        executor = JobExecutor(repo)
-        executor.execute(job, "test-worker")
-        
-        # Verify job is FAILED
-        updated_job = repo.get_by_id(job.id)
-        assert updated_job.status == JobStatus.FAILED
-        assert updated_job.error is not None
-        assert "orders" in updated_job.error.lower()
-    
-    def test_execute_with_retryable_error_schedules_retry(self, repo):
-        """Test that retryable errors schedule the next attempt."""
-        # This test is harder without mocking the processor.
-        # For now, we use a valid job that will succeed.
-        job = Job.create(
-            job_type="order_reconciliation",
-            payload={"orders": []},
-        )
-        repo.save(job)
-        
-        now = datetime.utcnow()
-        job.transition_to_running("test-worker", now)
-        repo.save(job)
-        
-        # Execute (will succeed)
-        executor = JobExecutor(repo)
-        executor.execute(job, "test-worker")
-        
-        # Verify success
-        updated_job = repo.get_by_id(job.id)
-        assert updated_job.status == JobStatus.COMPLETED
-    
-    def test_execute_exhausted_retries(self, repo):
-        """Test that exhausted retries mark job FAILED."""
-        job = Job.create(
-            job_type="order_reconciliation",
-            payload={"orders": []},
-            max_attempts=1,  # Only 1 attempt allowed
-        )
-        repo.save(job)
-        
-        now = datetime.utcnow()
-        job.transition_to_running("test-worker", now)
-        job.attempt_count = 1  # Already at max
-        repo.save(job)
-        
-        # Create a fake retryable error by using invalid job_type
-        job.job_type = "unknown_type"
-        repo.save(job)
-        
-        executor = JobExecutor(repo)
-        executor.execute(job, "test-worker")
-        
-        # Should be FAILED
-        updated_job = repo.get_by_id(job.id)
-        assert updated_job.status == JobStatus.FAILED
+def test_high_priority_jobs_finish_first(repo):
+    low = add_job(repo, priority=Priority.LOW)
+    high = add_job(repo, priority=Priority.HIGH)
+    normal = add_job(repo, priority=Priority.NORMAL)
+    drain(make_worker(repo))
+    done = sorted([low, normal, high], key=lambda j: job_row(j.id)["completed_at"])
+    assert [j.id for j in done] == [high.id, normal.id, low.id]
 
 
-class TestConcurrentJobClaiming:
-    """Test safe concurrent job claiming (critical concurrency test)."""
-    
-    def test_single_worker_claims_job(self, repo):
-        """Test that one worker can claim a job."""
-        job = Job.create(
-            job_type="order_reconciliation",
-            payload={"orders": []},
-        )
-        repo.save(job)
-        
-        # Claim
-        claimed_job = repo.claim_next_job("worker-1", datetime.utcnow())
-        
-        assert claimed_job is not None
-        assert claimed_job.id == job.id
-        assert claimed_job.status == JobStatus.RUNNING
-        assert claimed_job.claimed_by == "worker-1"
-    
-    def test_no_jobs_to_claim_returns_none(self, repo):
-        """Test that claiming when queue is empty returns None."""
-        # Don't create any jobs
-        claimed_job = repo.claim_next_job("worker-1", datetime.utcnow())
-        assert claimed_job is None
-    
-    def test_completed_job_cannot_be_claimed(self, repo):
-        """Test that COMPLETED jobs are not claimed."""
-        job = Job.create(
-            job_type="order_reconciliation",
-            payload={"orders": []},
-        )
-        repo.save(job)
-        
-        now = datetime.utcnow()
-        job.transition_to_running("worker-1", now)
-        job.transition_to_completed({"result": "data"}, now)
-        repo.save(job)
-        
-        # Try to claim: should get nothing
-        claimed_job = repo.claim_next_job("worker-2", datetime.utcnow())
-        assert claimed_job is None
-    
-    def test_priority_ordering(self, repo):
-        """Test that HIGH priority jobs are claimed first."""
-        now = datetime.utcnow()
-        
-        # Create jobs in reverse priority order
-        low_job = Job.create(
-            job_type="order_reconciliation",
-            payload={"orders": []},
-            priority=Priority.LOW,
-        )
-        normal_job = Job.create(
-            job_type="order_reconciliation",
-            payload={"orders": []},
-            priority=Priority.NORMAL,
-        )
-        high_job = Job.create(
-            job_type="order_reconciliation",
-            payload={"orders": []},
-            priority=Priority.HIGH,
-        )
-        
-        repo.save(low_job)
-        repo.save(normal_job)
-        repo.save(high_job)
-        
-        # Claim should get HIGH priority job first
-        claimed = repo.claim_next_job("worker-1", now)
-        assert claimed.id == high_job.id
-        
-        # Claim should get NORMAL priority job next
-        claimed = repo.claim_next_job("worker-2", now)
-        assert claimed.id == normal_job.id
-        
-        # Claim should get LOW priority job last
-        claimed = repo.claim_next_job("worker-3", now)
-        assert claimed.id == low_job.id
-    
-    def test_fifo_within_priority_tier(self, repo):
-        """Test FIFO ordering within the same priority tier."""
-        now = datetime.utcnow()
-        
-        # Create two NORMAL priority jobs
-        job1 = Job.create(
-            job_type="order_reconciliation",
-            payload={"orders": []},
-            priority=Priority.NORMAL,
-        )
-        # Simulate job1 being created first
-        job1.created_at = now
-        repo.save(job1)
-        
-        job2 = Job.create(
-            job_type="order_reconciliation",
-            payload={"orders": []},
-            priority=Priority.NORMAL,
-        )
-        # Simulate job2 being created after job1
-        job2.created_at = now + timedelta(seconds=1)
-        repo.save(job2)
-        
-        # Claim should get job1 first (created earlier)
-        claimed = repo.claim_next_job("worker-1", now)
-        assert claimed.id == job1.id
-        
-        # Claim should get job2 next
-        claimed = repo.claim_next_job("worker-2", now)
-        assert claimed.id == job2.id
-    
-    def test_only_pending_jobs_claimed(self, repo):
-        """Test that only PENDING jobs are eligible for claiming."""
-        now = datetime.utcnow()
-        
-        # Create multiple jobs in different states
-        pending_job = Job.create(
-            job_type="order_reconciliation",
-            payload={"orders": []},
-        )
-        
-        running_job = Job.create(
-            job_type="order_reconciliation",
-            payload={"orders": []},
-        )
-        running_job.transition_to_running("worker-1", now)
-        
-        completed_job = Job.create(
-            job_type="order_reconciliation",
-            payload={"orders": []},
-        )
-        completed_job.transition_to_running("worker-2", now)
-        completed_job.transition_to_completed({"result": "data"}, now)
-        
-        repo.save(pending_job)
-        repo.save(running_job)
-        repo.save(completed_job)
-        
-        # Only pending job should be claimed
-        claimed = repo.claim_next_job("worker-3", now)
-        assert claimed.id == pending_job.id
-        assert claimed.status == JobStatus.RUNNING
-        assert claimed.claimed_by == "worker-3"
+def test_flaky_job_is_retried_automatically_until_it_succeeds(repo):
+    """Resume claim 'automatic retries': previously jobs stuck in RETRYING forever."""
+    job = add_job(repo, job_type="flaky", payload={"fail_times": 2}, max_attempts=3)
+    drain(make_worker(repo))
+    row = job_row(job.id)
+    assert row["status"] == "COMPLETED" and row["result"] == {"succeeded_on_attempt": 3}
+    assert row["attempt_count"] == 3
+    assert [a["status"] for a in attempt_rows(job.id)] == ["RETRYING", "RETRYING", "COMPLETED"]
 
 
-class TestAttemptTracking:
-    """Test that attempt history is properly recorded."""
-    
-    def test_attempt_start_recorded(self, repo):
-        """Test that attempt start is recorded."""
-        job = Job.create(
-            job_type="order_reconciliation",
-            payload={"orders": []},
+def test_job_fails_for_good_when_attempts_run_out(repo):
+    job = add_job(repo, job_type="flaky", payload={"fail_times": 5}, max_attempts=3)
+    drain(make_worker(repo))
+    row = job_row(job.id)
+    assert row["status"] == "FAILED" and row["attempt_count"] == 3
+    assert "Gave up after 3 attempts" in row["error"]
+
+
+def test_stuck_job_is_recovered_and_does_not_block_healthy_jobs(repo):
+    """Regression for the bug where one stuck job made every worker crash before claiming."""
+    stuck = add_job(repo, job_type="sleep", payload={"seconds": 0})
+    repo.claim_next("crashed-worker", 60)
+    expire_lease(stuck.id)  # the worker died; its lease ran out
+    healthy = add_job(repo, job_type="sleep", payload={"seconds": 0})
+
+    worker = make_worker(repo)
+    assert worker.reap_expired() == 1
+    drain(worker)
+
+    assert job_row(healthy.id)["status"] == "COMPLETED"
+    assert job_row(stuck.id)["status"] == "COMPLETED"
+    assert [a["status"] for a in attempt_rows(stuck.id)] == ["ABANDONED", "COMPLETED"]
+
+
+def test_run_loop_processes_jobs_and_stops_gracefully(repo):
+    jobs = [add_job(repo, job_type="sleep", payload={"seconds": 0}) for _ in range(5)]
+    worker = make_worker(repo)
+    thread = threading.Thread(target=worker.run, kwargs={"install_signal_handlers": False})
+    thread.start()
+    try:
+        assert wait_until(
+            lambda: all(job_row(j.id)["status"] == "COMPLETED" for j in jobs), timeout=15
         )
-        repo.save(job)
-        
-        now = datetime.utcnow()
-        repo.record_attempt_start(
-            job_id=job.id,
-            attempt_number=1,
-            worker_id="test-worker",
-            started_at=now,
-        )
-        
-        # Verify (would require query for job_attempts table)
-        # For now, just verify no exception was raised
-        assert True
-    
-    def test_attempt_finish_recorded(self, repo):
-        """Test that attempt finish is recorded."""
-        job = Job.create(
-            job_type="order_reconciliation",
-            payload={"orders": []},
-        )
-        repo.save(job)
-        
-        now = datetime.utcnow()
-        repo.record_attempt_start(
-            job_id=job.id,
-            attempt_number=1,
-            worker_id="test-worker",
-            started_at=now,
-        )
-        
-        repo.record_attempt_finish(
-            job_id=job.id,
-            attempt_number=1,
-            status="COMPLETED",
-            error=None,
-            finished_at=datetime.utcnow(),
-        )
-        
-        # Verify (would require query for job_attempts table)
-        assert True
+    finally:
+        worker.stop()
+        thread.join(timeout=10)
+    assert not thread.is_alive()
+
+
+def test_loop_survives_database_trouble(repo):
+    class FlakyRepo:
+        """claim_next fails twice (DB restarting), then behaves."""
+
+        def __init__(self, inner):
+            self.inner, self.calls = inner, 0
+
+        def claim_next(self, *a, **kw):
+            self.calls += 1
+            if self.calls <= 2:
+                raise ConnectionError("db restarting")
+            return self.inner.claim_next(*a, **kw)
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+    job = add_job(repo, job_type="sleep", payload={"seconds": 0})
+    worker = Worker(repo=FlakyRepo(repo), registry=build_default_registry(), config=CONFIG, worker_id="w")
+    thread = threading.Thread(target=worker.run, kwargs={"install_signal_handlers": False})
+    thread.start()
+    try:
+        assert wait_until(lambda: job_row(job.id)["status"] == "COMPLETED", timeout=15)
+    finally:
+        worker.stop()
+        thread.join(timeout=10)

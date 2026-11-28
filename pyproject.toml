@@ -1,21 +1,45 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "jobflow"
-version = "0.1.0"
-description = "Reliable Concurrent Background Job Processing Platform"
+version = "1.0.0"
+description = "Reliable concurrent background job processing platform (FastAPI + PostgreSQL)"
+readme = "README.md"
 requires-python = ">=3.10"
-
 dependencies = [
     "fastapi==0.104.1",
     "uvicorn==0.24.0",
     "pydantic==2.5.0",
+    "pydantic-settings==2.1.0",
     "sqlalchemy==2.0.23",
     "alembic==1.13.0",
     "psycopg2-binary==2.9.9",
-    "httpx==0.25.2",
-    "pytest==7.4.3",
-    "pytest-asyncio==0.21.1",
+    "click>=8.1,<9",
 ]
 
-[build-system]
-requires = ["setuptools", "wheel"]
-build-backend = "setuptools.build_meta"
+[project.optional-dependencies]
+dev = [
+    "pytest==7.4.3",
+    "pytest-cov>=4.1",
+    "httpx==0.25.2",
+    "ruff>=0.4",
+]
+
+[project.scripts]
+jobflow = "jobflow.cli:cli"
+
+[tool.setuptools.packages.find]
+include = ["jobflow*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+extend-exclude = ["venv", "frontend", "alembic/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E501"]

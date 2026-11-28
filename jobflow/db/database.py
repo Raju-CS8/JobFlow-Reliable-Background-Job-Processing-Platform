@@ -1,53 +1,52 @@
-"""Database connection and session management."""
+"""Engine and session management.
 
-from sqlalchemy import create_engine, event
-from sqlalchemy.orm import sessionmaker, Session
-from sqlalchemy.pool import NullPool
-from jobflow.db.models import Base
-from jobflow.config import get_config
+The engine is created lazily (never at import time) so that importing the package does
+not require a database, and so tests can point it at a different database.
+"""
 
-# Get configuration
-config = get_config()
+import json
+from functools import lru_cache
 
-# Create engine
-engine = create_engine(
-    config.database_url,
-    echo=False,
-    poolclass=NullPool,  # Disable connection pooling for worker processes
-)
+from sqlalchemy import Engine, create_engine, text
+from sqlalchemy.orm import Session, sessionmaker
 
-# Create session factory
-SessionLocal = sessionmaker(
-    autocommit=False,
-    autoflush=False,
-    bind=engine,
-)
+from jobflow.config import get_settings
 
 
-def get_session() -> Session:
-    """
-    Get a database session.
-    Use as a context manager or dependency injection.
-    """
-    return SessionLocal()
+def _json_dumps(value: object) -> str:
+    # allow_nan=False: PostgreSQL's jsonb rejects NaN/Infinity, fail early with a clear error.
+    return json.dumps(value, allow_nan=False)
 
 
-def init_db() -> None:
-    """
-    Initialize the database by creating all tables.
-    Idempotent: safe to call multiple times.
-    """
-    Base.metadata.create_all(bind=engine)
+@lru_cache
+def get_engine() -> Engine:
+    settings = get_settings()
+    return create_engine(
+        settings.database_url,
+        pool_size=settings.db_pool_size,
+        max_overflow=settings.db_max_overflow,
+        pool_timeout=settings.db_pool_timeout_seconds,
+        pool_pre_ping=True,  # transparently replace connections dropped by the server
+        pool_recycle=1800,
+        json_serializer=_json_dumps,
+        connect_args={"application_name": "jobflow"},
+    )
 
 
-def drop_db() -> None:
-    """
-    Drop all tables.
-    Use only for testing.
-    """
-    Base.metadata.drop_all(bind=engine)
+@lru_cache
+def get_session_factory() -> sessionmaker[Session]:
+    return sessionmaker(bind=get_engine(), expire_on_commit=False, autoflush=False)
 
 
-def get_engine():
-    """Get the SQLAlchemy engine."""
-    return engine
+def check_database() -> None:
+    """Raise if the database is unreachable (used by the readiness probe)."""
+    with get_engine().connect() as connection:
+        connection.execute(text("SELECT 1"))
+
+
+def dispose_engine() -> None:
+    """Close pooled connections and drop cached engine/session factory."""
+    if get_engine.cache_info().currsize:
+        get_engine().dispose()
+    get_session_factory.cache_clear()
+    get_engine.cache_clear()

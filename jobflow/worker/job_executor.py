@@ -1,270 +1,154 @@
-"""Job execution logic for workers."""
+"""Runs one claimed job and records the outcome.
 
+Two deliberately separate phases
+--------------------------------
+1. *Run the processor* and classify what happened (success / permanent failure / transient
+   failure). Only processor exceptions are classified here.
+2. *Persist the outcome.* A failure while saving must **not** be mistaken for a processor
+   failure (the original code did, and tried to "retry" jobs it had just completed). If saving
+   fails, the job simply stays RUNNING; its lease expires and the reaper recovers it
+   (at-least-once semantics).
+"""
+
+import json
 import logging
-from datetime import datetime, timedelta
-from uuid import UUID
+from dataclasses import dataclass
+from enum import Enum
 
-from jobflow.domain.job import Job, JobStatus
-from jobflow.domain.exceptions import RetryableError, PermanentError
-from jobflow.processors.order_reconciliation import ValidationError
-from jobflow.repository.postgres_repo import PostgresJobRepository
-from jobflow.processors.order_reconciliation import OrderReconciliationProcessor
+from jobflow.domain.exceptions import PermanentError, RetryableError
+from jobflow.domain.job import Job, JobContext
+from jobflow.domain.retry import RetryPolicy
+from jobflow.processors.registry import ProcessorRegistry
+from jobflow.repository.base import JobRepository
+from jobflow.worker.heartbeat import LeaseHeartbeat
 
 logger = logging.getLogger(__name__)
 
 
+class ExecutionOutcome(str, Enum):
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    RETRY_SCHEDULED = "RETRY_SCHEDULED"
+    DISCARDED = "DISCARDED"  # we no longer owned the job; our result was thrown away
+    SAVE_ERROR = "SAVE_ERROR"  # could not persist; the reaper will recover the job
+
+
+@dataclass(frozen=True)
+class _Success:
+    result: dict
+
+
+@dataclass(frozen=True)
+class _Failure:
+    message: str
+    permanent: bool
+
+
+@dataclass(frozen=True)
+class ExecutorConfig:
+    lease_seconds: float
+    heartbeat_interval_seconds: float
+    job_timeout_seconds: float
+    retry_policy: RetryPolicy
+
+
 class JobExecutor:
-    """
-    Executes a claimed job and handles outcomes.
-    
-    - Success → COMPLETED
-    - Permanent error → FAILED
-    - Retryable error → RETRYING (with exponential backoff)
-    """
-    
-    # Base backoff in seconds for exponential retry
-    BACKOFF_BASE_SECONDS = 1
-    
-    def __init__(self, repo: PostgresJobRepository):
-        """
-        Initialize executor.
-        
-        Args:
-            repo: Job repository for persistence.
-        """
-        self.repo = repo
-    
-    def execute(self, job: Job, worker_id: str) -> None:
-        """
-        Execute a claimed job.
-        
-        Handles success, permanent errors, and retryable errors.
-        Updates job state and attempt history.
-        
-        Args:
-            job: The claimed job (should be in RUNNING state).
-            worker_id: The worker process ID.
-        """
-        if job.status != JobStatus.RUNNING:
-            raise ValueError(f"Job must be RUNNING, got {job.status}")
-        
-        now = datetime.utcnow()
-        attempt_number = job.attempt_count + 1
-        
-        # Record attempt start
+    def __init__(
+        self,
+        repo: JobRepository,
+        registry: ProcessorRegistry,
+        config: ExecutorConfig,
+        worker_id: str,
+    ) -> None:
+        self._repo = repo
+        self._registry = registry
+        self._config = config
+        self._worker_id = worker_id
+
+    def execute(self, job: Job) -> ExecutionOutcome:
+        """Run a job that this worker has just claimed (``job.attempt_count`` is its attempt)."""
+        log_extra = {
+            "job_id": str(job.id),
+            "job_type": job.job_type,
+            "attempt": job.attempt_count,
+            "worker_id": self._worker_id,
+        }
+        with LeaseHeartbeat(
+            self._repo,
+            job.id,
+            self._worker_id,
+            job.attempt_count,
+            lease_seconds=self._config.lease_seconds,
+            interval_seconds=self._config.heartbeat_interval_seconds,
+            timeout_seconds=self._config.job_timeout_seconds,
+        ) as heartbeat:
+            outcome = self._run_processor(job)
+
+        if heartbeat.lease_lost.is_set():
+            logger.warning("discarding result: lease was lost", extra=log_extra)
+            return ExecutionOutcome.DISCARDED
         try:
-            self.repo.record_attempt_start(
-                job_id=job.id,
-                attempt_number=attempt_number,
-                worker_id=worker_id,
-                started_at=now,
+            return self._persist(job, outcome, log_extra)
+        except Exception:
+            logger.exception(
+                "could not save job outcome; lease will expire and the job will be recovered",
+                extra=log_extra,
             )
-        except Exception as e:
-            logger.error(f"Failed to record attempt start for job {job.id}: {e}")
-            return
-        
-        # Execute the job
+            return ExecutionOutcome.SAVE_ERROR
+
+    # -- phase 1: run & classify ------------------------------------------------------
+    def _run_processor(self, job: Job) -> _Success | _Failure:
+        context = JobContext(job.id, job.attempt_count, job.max_attempts)
         try:
-            result = self._execute_job(job)
-            
-            # Success
-            self.repo.mark_completed(
-                job_id=job.id,
-                result=result,
-                now=datetime.utcnow(),
+            processor = self._registry.get(job.job_type)
+            result = processor.process(job.payload, context)
+            try:
+                json.dumps(result, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise PermanentError(f"processor result is not valid JSON: {exc}") from exc
+            return _Success(result)
+        except PermanentError as exc:
+            return _Failure(str(exc), permanent=True)
+        except RetryableError as exc:
+            return _Failure(str(exc), permanent=False)
+        except Exception as exc:  # unexpected: could be transient, so allow retries
+            logger.exception(
+                "unexpected processor error",
+                extra={"job_id": str(job.id), "job_type": job.job_type},
             )
-            
-            self.repo.record_attempt_finish(
-                job_id=job.id,
-                attempt_number=attempt_number,
-                status=JobStatus.COMPLETED.value,
-                error=None,
-                finished_at=datetime.utcnow(),
+            return _Failure(f"Unexpected error: {type(exc).__name__}: {exc}", permanent=False)
+
+    # -- phase 2: persist ---------------------------------------------------------------
+    def _persist(
+        self, job: Job, outcome: _Success | _Failure, log_extra: dict
+    ) -> ExecutionOutcome:
+        attempt = job.attempt_count
+        if isinstance(outcome, _Success):
+            saved = self._repo.complete(job.id, self._worker_id, attempt, outcome.result)
+            result = ExecutionOutcome.COMPLETED
+        elif outcome.permanent:
+            saved = self._repo.fail(job.id, self._worker_id, attempt, outcome.message)
+            result = ExecutionOutcome.FAILED
+        elif job.is_final_attempt:
+            saved = self._repo.fail(
+                job.id,
+                self._worker_id,
+                attempt,
+                f"Gave up after {attempt} attempts: {outcome.message}",
             )
-            
-            logger.info(
-                f"Job {job.id} completed successfully. "
-                f"Attempt {attempt_number}/{job.max_attempts}"
-            )
-        
-        except ValidationError as e:
-            # Validation errors are PERMANENT - don't retry
-            # MUST BE FIRST in the exception chain
-            error_msg = str(e)
-            
-            self.repo.mark_failed(
-                job_id=job.id,
-                error=error_msg,
-                now=datetime.utcnow(),
-            )
-            
-            self.repo.record_attempt_finish(
-                job_id=job.id,
-                attempt_number=attempt_number,
-                status=JobStatus.FAILED.value,
-                error=error_msg,
-                finished_at=datetime.utcnow(),
-            )
-            
-            logger.warning(
-                f"Job {job.id} validation failed: {error_msg}. "
-                f"Not retrying."
-            )
-        
-        except PermanentError as e:
-            # Permanent error: mark FAILED, no retry
-            error_msg = str(e)
-            
-            self.repo.mark_failed(
-                job_id=job.id,
-                error=error_msg,
-                now=datetime.utcnow(),
-            )
-            
-            self.repo.record_attempt_finish(
-                job_id=job.id,
-                attempt_number=attempt_number,
-                status=JobStatus.FAILED.value,
-                error=error_msg,
-                finished_at=datetime.utcnow(),
-            )
-            
-            logger.warning(
-                f"Job {job.id} failed permanently: {error_msg}. "
-                f"Not retrying."
-            )
-        
-        except RetryableError as e:
-            # Retryable error: check if we can retry
-            error_msg = str(e)
-            
-            if attempt_number >= job.max_attempts:
-                # Exhausted retries: mark FAILED
-                self.repo.mark_failed(
-                    job_id=job.id,
-                    error=f"Retryable error after {attempt_number} attempts: {error_msg}",
-                    now=datetime.utcnow(),
-                )
-                
-                self.repo.record_attempt_finish(
-                    job_id=job.id,
-                    attempt_number=attempt_number,
-                    status=JobStatus.FAILED.value,
-                    error=error_msg,
-                    finished_at=datetime.utcnow(),
-                )
-                
-                logger.error(
-                    f"Job {job.id} exhausted retries ({attempt_number}/{job.max_attempts}). "
-                    f"Marking FAILED."
-                )
-            else:
-                # Retry eligible: schedule next attempt with exponential backoff
-                next_attempt_at = self._calculate_next_attempt(attempt_number)
-                
-                self.repo.mark_retrying(
-                    job_id=job.id,
-                    error=error_msg,
-                    next_attempt_at=next_attempt_at,
-                    now=datetime.utcnow(),
-                )
-                
-                self.repo.record_attempt_finish(
-                    job_id=job.id,
-                    attempt_number=attempt_number,
-                    status=JobStatus.RETRYING.value,
-                    error=error_msg,
-                    finished_at=datetime.utcnow(),
-                )
-                
-                delay_seconds = (next_attempt_at - datetime.utcnow()).total_seconds()
-                logger.info(
-                    f"Job {job.id} retryable error: {error_msg}. "
-                    f"Scheduled for retry at {next_attempt_at.isoformat()} "
-                    f"({delay_seconds:.1f}s from now). "
-                    f"Attempt {attempt_number}/{job.max_attempts}"
-                )
-        
-        except Exception as e:
-            # Unexpected error: treat as retryable
-            # THIS MUST BE LAST - catches everything else
-            error_msg = f"Unexpected error: {type(e).__name__}: {str(e)}"
-            
-            if attempt_number >= job.max_attempts:
-                self.repo.mark_failed(
-                    job_id=job.id,
-                    error=error_msg,
-                    now=datetime.utcnow(),
-                )
-                
-                self.repo.record_attempt_finish(
-                    job_id=job.id,
-                    attempt_number=attempt_number,
-                    status=JobStatus.FAILED.value,
-                    error=error_msg,
-                    finished_at=datetime.utcnow(),
-                )
-                
-                logger.error(
-                    f"Job {job.id} failed with unexpected error after {attempt_number} attempts: {error_msg}"
-                )
-            else:
-                next_attempt_at = self._calculate_next_attempt(attempt_number)
-                
-                self.repo.mark_retrying(
-                    job_id=job.id,
-                    error=error_msg,
-                    next_attempt_at=next_attempt_at,
-                    now=datetime.utcnow(),
-                )
-                
-                self.repo.record_attempt_finish(
-                    job_id=job.id,
-                    attempt_number=attempt_number,
-                    status=JobStatus.RETRYING.value,
-                    error=error_msg,
-                    finished_at=datetime.utcnow(),
-                )
-                
-                logger.warning(
-                    f"Job {job.id} unexpected error, retrying: {error_msg}. "
-                    f"Attempt {attempt_number}/{job.max_attempts}"
-                )
-    
-    def _execute_job(self, job: Job) -> dict:
-        """
-        Execute the actual job logic based on job_type.
-        
-        Currently supports: order_reconciliation
-        
-        Args:
-            job: The job to execute.
-        
-        Returns:
-            Result dictionary.
-        
-        Raises:
-            PermanentError: For invalid input.
-            RetryableError: For transient failures.
-        """
-        if job.job_type == "order_reconciliation":
-            return OrderReconciliationProcessor.process(job.payload)
+            result = ExecutionOutcome.FAILED
         else:
-            raise PermanentError(f"Unknown job type: {job.job_type}")
-    
-    @staticmethod
-    def _calculate_next_attempt(attempt_number: int) -> datetime:
-        """
-        Calculate next attempt time using exponential backoff.
-        
-        Base: 1 second
-        Sequence: 1s, 2s, 4s, 8s, ...
-        
-        Args:
-            attempt_number: The current attempt number (1-indexed).
-        
-        Returns:
-            Datetime of next eligible attempt.
-        """
-        backoff_seconds = JobExecutor.BACKOFF_BASE_SECONDS * (2 ** (attempt_number - 1))
-        return datetime.utcnow() + timedelta(seconds=backoff_seconds)
+            delay = self._config.retry_policy.delay_seconds(attempt)
+            saved = self._repo.schedule_retry(
+                job.id, self._worker_id, attempt, outcome.message, delay
+            )
+            result = ExecutionOutcome.RETRY_SCHEDULED
+            log_extra = {**log_extra, "retry_in_seconds": round(delay, 3)}
+
+        if not saved:
+            logger.warning(
+                "discarding result: job is no longer owned by this attempt", extra=log_extra
+            )
+            return ExecutionOutcome.DISCARDED
+        logger.info(f"job {result.value.lower()}", extra=log_extra)
+        return result

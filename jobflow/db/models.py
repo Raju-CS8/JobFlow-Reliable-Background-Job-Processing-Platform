@@ -1,81 +1,131 @@
-"""SQLAlchemy ORM models for JobFlow."""
+"""SQLAlchemy ORM models.
 
-from sqlalchemy import Column, String, Integer, DateTime, ForeignKey, Text, JSON, Index, CheckConstraint
-from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import declarative_base, relationship
-from datetime import datetime
+Design notes
+------------
+* ``timestamptz`` everywhere; "now" is always the *database* clock so that API servers and
+  workers on different machines agree.
+* ``priority`` is a small integer (0=LOW, 1=NORMAL, 2=HIGH) so it sorts correctly and can be
+  served by an index (string priorities sort alphabetically: HIGH < LOW < NORMAL).
+* ``available_at`` is the single "may run from" timestamp: new jobs get ``now()``, retries get
+  ``now() + backoff``. The claim query is then one simple predicate.
+* ``lease_expires_at`` + ``claimed_by`` + ``attempt_count`` implement leases and fencing: only
+  the worker that holds the current attempt may finish the job.
+"""
+
 import uuid
+from datetime import datetime
+from typing import Any
 
-Base = declarative_base()
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    SmallInteger,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    pass
 
 
 class Job(Base):
-    """ORM model for the jobs table."""
-    
     __tablename__ = "jobs"
-    
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    job_type = Column(String(100), nullable=False)
-    status = Column(String(20), nullable=False, default="PENDING")
-    priority = Column(String(10), nullable=False, default="NORMAL")
-    payload = Column(JSON, nullable=False, default={})
-    result = Column(JSON, nullable=True)
-    error = Column(Text, nullable=True)
-    attempt_count = Column(Integer, nullable=False, default=0)
-    max_attempts = Column(Integer, nullable=False, default=3)
-    claimed_by = Column(String(255), nullable=True)
-    next_attempt_at = Column(DateTime(timezone=False), nullable=True)
-    created_at = Column(DateTime(timezone=False), nullable=False, default=datetime.utcnow)
-    updated_at = Column(DateTime(timezone=False), nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
-    started_at = Column(DateTime(timezone=False), nullable=True)
-    completed_at = Column(DateTime(timezone=False), nullable=True)
-    
-    # Relationships
-    attempts = relationship("JobAttempt", back_populates="job", cascade="all, delete-orphan")
-    
-    # Constraints
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    job_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(20), nullable=False, server_default=text("'PENDING'")
+    )
+    priority: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default=text("1"))
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+    )
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("3"))
+    claimed_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    available_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    idempotency_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    attempts: Mapped[list["JobAttempt"]] = relationship(
+        back_populates="job", cascade="all, delete-orphan", order_by="JobAttempt.attempt_number"
+    )
+
     __table_args__ = (
-        Index("ix_jobs_status_priority_created_at", "status", "priority", "created_at"),
-        Index("ix_jobs_status_next_attempt_at", "status", "next_attempt_at"),
+        UniqueConstraint("idempotency_key", name="uq_jobs_idempotency_key"),
         CheckConstraint(
             "status IN ('PENDING', 'RUNNING', 'COMPLETED', 'FAILED', 'RETRYING')",
             name="ck_jobs_status",
         ),
+        CheckConstraint("priority BETWEEN 0 AND 2", name="ck_jobs_priority"),
+        CheckConstraint("attempt_count >= 0", name="ck_jobs_attempt_count"),
+        CheckConstraint("max_attempts >= 1", name="ck_jobs_max_attempts"),
+        # A RUNNING job must always be owned and leased; this makes "orphaned RUNNING" rows
+        # impossible to create by accident.
         CheckConstraint(
-            "priority IN ('LOW', 'NORMAL', 'HIGH')",
-            name="ck_jobs_priority",
+            "status <> 'RUNNING' OR (claimed_by IS NOT NULL AND lease_expires_at IS NOT NULL)",
+            name="ck_jobs_running_has_lease",
         ),
+        # Serves the hot claim query: only claimable rows are indexed, in claim order.
+        Index(
+            "ix_jobs_claimable",
+            text("priority DESC"),
+            "available_at",
+            "created_at",
+            postgresql_where=text("status IN ('PENDING', 'RETRYING')"),
+        ),
+        # Serves the reaper: expired leases among RUNNING rows.
+        Index(
+            "ix_jobs_running_lease",
+            "lease_expires_at",
+            postgresql_where=text("status = 'RUNNING'"),
+        ),
+        Index("ix_jobs_created_at", text("created_at DESC")),
+        Index("ix_jobs_status_created_at", "status", text("created_at DESC")),
     )
-    
-    def __repr__(self) -> str:
-        return f"<Job(id={self.id}, job_type={self.job_type}, status={self.status})>"
 
 
 class JobAttempt(Base):
-    """ORM model for the job_attempts table."""
-    
     __tablename__ = "job_attempts"
-    
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    job_id = Column(UUID(as_uuid=True), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False)
-    attempt_number = Column(Integer, nullable=False)
-    worker_id = Column(String(255), nullable=True)
-    status = Column(String(20), nullable=False)
-    error = Column(Text, nullable=True)
-    started_at = Column(DateTime(timezone=False), nullable=True)
-    finished_at = Column(DateTime(timezone=False), nullable=True)
-    
-    # Relationships
-    job = relationship("Job", back_populates="attempts")
-    
-    # Constraints
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    job_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False
+    )
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    worker_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    job: Mapped[Job] = relationship(back_populates="attempts")
+
     __table_args__ = (
-        Index("ix_job_attempts_job_id", "job_id"),
+        UniqueConstraint("job_id", "attempt_number", name="uq_job_attempts_job_id_attempt_number"),
         CheckConstraint(
-            "status IN ('RUNNING', 'COMPLETED', 'FAILED', 'RETRYING')",
+            "status IN ('RUNNING', 'COMPLETED', 'FAILED', 'RETRYING', 'ABANDONED')",
             name="ck_job_attempts_status",
         ),
     )
-    
-    def __repr__(self) -> str:
-        return f"<JobAttempt(id={self.id}, job_id={self.job_id}, attempt_number={self.attempt_number})>"

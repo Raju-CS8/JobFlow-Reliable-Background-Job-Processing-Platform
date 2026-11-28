@@ -1,19 +1,29 @@
-"""Domain-level exceptions for job processing."""
+"""Domain-level exceptions.
+
+The split between *retryable* and *permanent* failures drives the whole retry policy:
+retrying a permanent failure only wastes capacity, giving up on a transient one loses work.
+"""
 
 
-class RetryableError(Exception):
-    """
-    Raised when a job encounters a transient failure that should be retried.
-    
-    Examples: temporary network issues, database connection timeouts.
-    """
-    pass
+class JobFlowError(Exception):
+    """Base class for all JobFlow errors."""
 
 
-class PermanentError(Exception):
-    """
-    Raised when a job encounters a permanent failure that should not be retried.
-    
-    Examples: malformed input, validation failure, logic error.
-    """
-    pass
+class RetryableError(JobFlowError):
+    """A transient failure (network blip, timeout, dependency briefly down). Will be retried."""
+
+
+class PermanentError(JobFlowError):
+    """A failure that retrying cannot fix (bad input, logic error). The job fails immediately."""
+
+
+class ValidationError(PermanentError):
+    """Input failed validation."""
+
+
+class UnknownJobTypeError(PermanentError):
+    """No processor is registered for the job type."""
+
+
+class InvalidTransitionError(JobFlowError, ValueError):
+    """An illegal job state transition was attempted."""

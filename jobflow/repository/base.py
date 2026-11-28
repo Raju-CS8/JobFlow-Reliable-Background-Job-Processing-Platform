@@ -1,122 +1,92 @@
-"""Abstract repository interface for JobFlow."""
+"""Repository interface: everything the application needs from the job store."""
 
+import uuid
 from abc import ABC, abstractmethod
-from uuid import UUID
-from datetime import datetime
-from typing import Optional, List
+from dataclasses import dataclass
+from typing import Literal
 
-from jobflow.domain.job import Job, JobStatus, Priority
+from jobflow.domain.job import Job, JobAttempt, JobStatus
+from jobflow.domain.retry import RetryPolicy
+
+
+@dataclass(frozen=True)
+class ReapedJob:
+    """A job whose worker disappeared (lease expired) and what was done about it."""
+
+    job_id: uuid.UUID
+    attempt_number: int
+    outcome: Literal["requeued", "failed"]
 
 
 class JobRepository(ABC):
+    """Persistence contract.
+
+    Every method that changes a job's state *after it was claimed* takes ``worker_id`` and
+    ``attempt_number`` and returns ``False`` when the caller no longer owns that attempt
+    (its lease expired and the job was recovered or re-claimed). This is "fencing": a slow or
+    partitioned worker can never overwrite the outcome of a newer attempt.
     """
-    Abstract repository for job persistence.
-    
-    Implementations handle all database operations and transactions.
-    """
-    
+
+    # -- producers / readers ----------------------------------------------------------
     @abstractmethod
-    def save(self, job: Job) -> None:
+    def add(self, job: Job) -> tuple[Job, bool]:
+        """Insert a job. Returns ``(job, created)``.
+
+        If ``job.idempotency_key`` already exists, nothing is inserted and the existing job
+        is returned with ``created=False``.
         """
-        Save a new job or update an existing one.
-        
-        For new jobs, generates ID if not present.
-        For updates, ensures state transitions are valid.
-        """
-        pass
-    
+
     @abstractmethod
-    def get_by_id(self, job_id: UUID) -> Optional[Job]:
-        """Retrieve a job by ID. Returns None if not found."""
-        pass
-    
+    def get(self, job_id: uuid.UUID) -> Job | None: ...
+
     @abstractmethod
-    def claim_next_job(self, worker_id: str, now: datetime) -> Optional[Job]:
-        """
-        Atomically claim the next eligible PENDING job for a worker.
-        
-        Uses database locking (FOR UPDATE SKIP LOCKED) to ensure
-        safe concurrent claiming: two workers cannot simultaneously claim
-        the same job.
-        
-        Returns the claimed job transitioned to RUNNING, or None if no
-        eligible job exists.
-        """
-        pass
-    
+    def get_attempts(self, job_id: uuid.UUID) -> list[JobAttempt]: ...
+
     @abstractmethod
-    def mark_completed(
+    def list_jobs(
+        self, *, limit: int, offset: int, status: JobStatus | None = None
+    ) -> tuple[list[Job], int]:
+        """Newest first. Returns ``(page, total_matching)``."""
+
+    @abstractmethod
+    def stats(self) -> dict[str, int]:
+        """Job counts per status (all five statuses always present) plus ``total``."""
+
+    # -- worker side ------------------------------------------------------------------
+    @abstractmethod
+    def claim_next(self, worker_id: str, lease_seconds: float) -> Job | None:
+        """Atomically claim the best runnable job and start a new attempt.
+
+        Runnable = PENDING/RETRYING with ``available_at <= now``. Order: priority (high first),
+        then availability time (oldest first). Safe under any number of concurrent workers.
+        """
+
+    @abstractmethod
+    def heartbeat(
+        self, job_id: uuid.UUID, worker_id: str, attempt_number: int, lease_seconds: float
+    ) -> bool:
+        """Extend the lease. ``False`` means the lease was lost."""
+
+    @abstractmethod
+    def complete(
+        self, job_id: uuid.UUID, worker_id: str, attempt_number: int, result: dict
+    ) -> bool: ...
+
+    @abstractmethod
+    def fail(
+        self, job_id: uuid.UUID, worker_id: str, attempt_number: int, error: str
+    ) -> bool: ...
+
+    @abstractmethod
+    def schedule_retry(
         self,
-        job_id: UUID,
-        result: dict,
-        now: datetime,
-    ) -> None:
-        """Mark a job as COMPLETED with the result."""
-        pass
-    
-    @abstractmethod
-    def mark_failed(
-        self,
-        job_id: UUID,
-        error: str,
-        now: datetime,
-    ) -> None:
-        """Mark a job as FAILED with the error message."""
-        pass
-    
-    @abstractmethod
-    def mark_retrying(
-        self,
-        job_id: UUID,
-        error: str,
-        next_attempt_at: datetime,
-        now: datetime,
-    ) -> None:
-        """Mark a job as RETRYING and schedule next attempt."""
-        pass
-    
-    @abstractmethod
-    def promote_retrying_to_pending(self, job_id: UUID, now: datetime) -> None:
-        """
-        Transition a RETRYING job back to PENDING when retry time arrives.
-        
-        Increments attempt_count.
-        """
-        pass
-    
-    @abstractmethod
-    def get_stuck_jobs(
-        self,
-        stuck_threshold_seconds: int,
-        now: datetime,
-    ) -> List[Job]:
-        """
-        Retrieve RUNNING jobs stuck longer than the threshold.
-        
-        Used for crash recovery: returns jobs that started more than
-        stuck_threshold_seconds ago and are still in RUNNING state.
-        """
-        pass
-    
-    @abstractmethod
-    def record_attempt_start(
-        self,
-        job_id: UUID,
-        attempt_number: int,
+        job_id: uuid.UUID,
         worker_id: str,
-        started_at: datetime,
-    ) -> None:
-        """Record that a worker started processing an attempt."""
-        pass
-    
-    @abstractmethod
-    def record_attempt_finish(
-        self,
-        job_id: UUID,
         attempt_number: int,
-        status: str,
-        error: Optional[str],
-        finished_at: datetime,
-    ) -> None:
-        """Record that an attempt finished (completed, failed, or retrying)."""
-        pass
+        error: str,
+        delay_seconds: float,
+    ) -> bool: ...
+
+    @abstractmethod
+    def reap_expired(self, policy: RetryPolicy, limit: int = 100) -> list[ReapedJob]:
+        """Recover RUNNING jobs whose lease expired (crashed/partitioned workers)."""
