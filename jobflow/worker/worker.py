@@ -1,185 +1,151 @@
-"""Worker process for JobFlow."""
+"""Worker process: claim -> execute -> repeat, plus crash recovery and graceful shutdown."""
 
 import logging
-import signal
-import time
-from datetime import datetime, timedelta
 import os
+import random
+import signal
+import socket
+import threading
+import time
+import uuid
+from dataclasses import dataclass
 
-from jobflow.db.database import get_session, get_engine
+from jobflow.config import Settings, get_settings
+from jobflow.db.database import get_session_factory
+from jobflow.domain.retry import RetryPolicy
+from jobflow.processors.registry import ProcessorRegistry, get_registry
+from jobflow.repository.base import JobRepository
 from jobflow.repository.postgres_repo import PostgresJobRepository
-from jobflow.worker.job_executor import JobExecutor
-from jobflow.config import get_config
+from jobflow.worker.job_executor import ExecutionOutcome, ExecutorConfig, JobExecutor
 
 logger = logging.getLogger(__name__)
 
+_MAX_ERROR_BACKOFF_SECONDS = 30.0
+
+
+@dataclass(frozen=True)
+class WorkerConfig:
+    lease_seconds: float = 60.0
+    heartbeat_interval_seconds: float = 20.0
+    job_timeout_seconds: float = 900.0
+    poll_interval_seconds: float = 1.0
+    reaper_interval_seconds: float = 15.0
+    retry_policy: RetryPolicy = RetryPolicy()
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> "WorkerConfig":
+        return cls(
+            lease_seconds=settings.lease_seconds,
+            heartbeat_interval_seconds=settings.effective_heartbeat_interval,
+            job_timeout_seconds=settings.job_timeout_seconds,
+            poll_interval_seconds=settings.poll_interval_seconds,
+            reaper_interval_seconds=settings.reaper_interval_seconds,
+            retry_policy=RetryPolicy(settings.retry_base_seconds, settings.retry_max_seconds),
+        )
+
+
+def default_worker_id() -> str:
+    """Unique per process *instance*: host + pid + random suffix (pids get reused)."""
+    return f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+
 
 class Worker:
-    """
-    Independent worker process that claims and executes jobs.
-    
-    Loop:
-    1. Recover any stuck jobs (heuristic)
-    2. Claim next eligible job from PostgreSQL
-    3. Execute the job
-    4. Persist result/error/retry
-    5. Sleep if no work available
-    """
-    
-    def __init__(self, worker_id: str = None):
-        """
-        Initialize worker.
-        
-        Args:
-            worker_id: Unique worker identifier. If None, generates from hostname + PID.
-        """
-        if worker_id is None:
-            hostname = os.uname().nodename if hasattr(os, 'uname') else os.environ.get('COMPUTERNAME', 'unknown')
-            pid = os.getpid()
-            worker_id = f"{hostname}-{pid}"
-        
-        self.worker_id = worker_id
-        self.running = True
-        self.config = get_config()
-        
-        logger.info(f"Worker initialized: {self.worker_id}")
-    
-    def run(self, poll_interval: float = 1.0) -> None:
-        """
-        Run the worker loop continuously.
-        
-        Args:
-            poll_interval: Seconds to sleep when no work is available.
-        """
-        logger.info(f"Worker {self.worker_id} starting main loop (poll_interval={poll_interval}s)")
-        
-        # Register signal handlers for graceful shutdown
-        signal.signal(signal.SIGINT, self._handle_shutdown)
-        signal.signal(signal.SIGTERM, self._handle_shutdown)
-        
-        try:
-            while self.running:
-                try:
-                    self._iteration(poll_interval)
-                except Exception as e:
-                    logger.error(f"Worker {self.worker_id} iteration failed: {e}", exc_info=True)
-                    # Sleep briefly before retry to avoid tight loop on persistent errors
-                    time.sleep(poll_interval)
-        except KeyboardInterrupt:
-            logger.info(f"Worker {self.worker_id} interrupted")
-        finally:
-            logger.info(f"Worker {self.worker_id} stopped")
-    
-    def _iteration(self, poll_interval: float) -> None:
-        """
-        One iteration of the worker loop.
-        
-        Args:
-            poll_interval: Seconds to sleep if no work found.
-        """
-        session = get_session()
-        
-        try:
-            repo = PostgresJobRepository(session)
-            now = datetime.utcnow()
-            
-            # Step 1: Recover stuck jobs (heuristic)
-            self._recover_stuck_jobs(repo, now)
-            
-            # Step 2: Promote RETRYING jobs to PENDING if retry time has arrived
-            self._promote_eligible_retries(repo, now)
-            
-            # Step 3: Claim next eligible job
-            job = repo.claim_next_job(self.worker_id, now)
-            
-            if job is None:
-                # No work available: sleep and continue
-                logger.debug(f"Worker {self.worker_id}: no jobs available, sleeping {poll_interval}s")
-                time.sleep(poll_interval)
-                return
-            
-            logger.info(f"Worker {self.worker_id} claimed job {job.id} (type={job.job_type}, attempt {job.attempt_count + 1}/{job.max_attempts})")
-            
-            # Step 4: Execute the job
-            executor = JobExecutor(repo)
-            executor.execute(job, self.worker_id)
-        
-        finally:
-            session.close()
-    
-    def _recover_stuck_jobs(self, repo: PostgresJobRepository, now: datetime) -> None:
-        """
-        Recover RUNNING jobs that have been stuck longer than the threshold.
-        
-        This is a heuristic: a genuinely slow job can be mistaken for stuck.
-        The deterministic/idempotent workload makes re-execution safe from
-        correctness perspective, though potentially wasteful.
-        
-        Args:
-            repo: Job repository.
-            now: Current datetime.
-        """
-        stuck_jobs = repo.get_stuck_jobs(
-            stuck_threshold_seconds=self.config.stuck_job_threshold_seconds,
-            now=now,
+    """Single-threaded job runner. Run several processes for parallelism."""
+
+    def __init__(
+        self,
+        repo: JobRepository | None = None,
+        registry: ProcessorRegistry | None = None,
+        config: WorkerConfig | None = None,
+        worker_id: str | None = None,
+    ) -> None:
+        self.worker_id = worker_id or default_worker_id()
+        self.config = config or WorkerConfig.from_settings(get_settings())
+        self._repo = repo or PostgresJobRepository(get_session_factory())
+        self._registry = registry or get_registry()
+        self._executor = JobExecutor(
+            self._repo,
+            self._registry,
+            ExecutorConfig(
+                lease_seconds=self.config.lease_seconds,
+                heartbeat_interval_seconds=self.config.heartbeat_interval_seconds,
+                job_timeout_seconds=self.config.job_timeout_seconds,
+                retry_policy=self.config.retry_policy,
+            ),
+            self.worker_id,
         )
-        
-        if not stuck_jobs:
-            return
-        
-        logger.warning(
-            f"Worker {self.worker_id} found {len(stuck_jobs)} stuck jobs "
-            f"(threshold={self.config.stuck_job_threshold_seconds}s)"
+        self._stop = threading.Event()
+        self._next_reap = 0.0  # monotonic time of the next recovery sweep
+
+    # -- one unit of work -----------------------------------------------------------------
+    def run_once(self) -> ExecutionOutcome | None:
+        """Claim and execute at most one job. ``None`` means the queue had nothing runnable."""
+        job = self._repo.claim_next(self.worker_id, self.config.lease_seconds)
+        if job is None:
+            return None
+        logger.info(
+            "claimed job",
+            extra={
+                "job_id": str(job.id),
+                "job_type": job.job_type,
+                "attempt": job.attempt_count,
+                "worker_id": self.worker_id,
+            },
         )
-        
-        for stuck_job in stuck_jobs:
+        return self._executor.execute(job)
+
+    def reap_expired(self) -> int:
+        """Recover jobs whose worker died. Safe to run from every worker concurrently."""
+        reaped = self._repo.reap_expired(self.config.retry_policy)
+        for item in reaped:
             logger.warning(
-                f"Recovering stuck job {stuck_job.id} "
-                f"(started {(now - stuck_job.started_at).total_seconds():.0f}s ago)"
+                "recovered job from dead worker",
+                extra={
+                    "job_id": str(item.job_id),
+                    "attempt": item.attempt_number,
+                    "outcome": item.outcome,
+                    "worker_id": self.worker_id,
+                },
             )
-            # Transition back to PENDING for retry
-            repo.promote_retrying_to_pending(stuck_job.id, now)
-    
-    def _promote_eligible_retries(self, repo: PostgresJobRepository, now: datetime) -> None:
-        """
-        Check for RETRYING jobs whose next_attempt_at has arrived.
-        Promote them back to PENDING so they can be claimed.
-        
-        Note: This is a simplified version. In production, this would be
-        done via a background task or query for efficiency.
-        
-        Args:
-            repo: Job repository.
-            now: Current datetime.
-        """
-        # For now, this is a no-op at the worker level.
-        # A separate background process or scheduled task should handle this.
-        # Alternatively, we could query for eligible retries here.
-        pass
-    
-    def _handle_shutdown(self, signum, frame):
-        """Handle shutdown signals gracefully."""
-        logger.info(f"Worker {self.worker_id} received shutdown signal")
-        self.running = False
+        return len(reaped)
 
+    # -- main loop --------------------------------------------------------------------------
+    def run(self, install_signal_handlers: bool = True) -> None:
+        if install_signal_handlers:
+            signal.signal(signal.SIGINT, self._handle_signal)
+            signal.signal(signal.SIGTERM, self._handle_signal)
+        logger.info("worker started", extra={"worker_id": self.worker_id})
 
-def main():
-    """Entry point for running a worker process."""
-    import sys
-    
-    # Configure logging
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    )
-    
-    # Get worker ID from command line or generate default
-    worker_id = sys.argv[1] if len(sys.argv) > 1 else None
-    
-    # Create and run worker
-    worker = Worker(worker_id=worker_id)
-    worker.run()
+        error_backoff = 1.0
+        while not self._stop.is_set():
+            try:
+                self._reap_if_due()
+                processed = self.run_once() is not None
+                error_backoff = 1.0
+            except Exception:
+                # Infrastructure problem (e.g. database restarting): back off, never spin.
+                logger.exception("worker iteration failed", extra={"worker_id": self.worker_id})
+                self._stop.wait(error_backoff)
+                error_backoff = min(error_backoff * 2, _MAX_ERROR_BACKOFF_SECONDS)
+                continue
+            if not processed:
+                # Jitter keeps many idle workers from polling the database in lock-step.
+                self._stop.wait(self.config.poll_interval_seconds * random.uniform(0.8, 1.2))
+        logger.info("worker stopped", extra={"worker_id": self.worker_id})
 
+    def stop(self) -> None:
+        """Ask the loop to exit after the current job (graceful shutdown)."""
+        self._stop.set()
 
-if __name__ == "__main__":
-    main()
+    def _reap_if_due(self) -> None:
+        now = time.monotonic()
+        if now >= self._next_reap:
+            self._next_reap = now + self.config.reaper_interval_seconds * random.uniform(0.8, 1.2)
+            self.reap_expired()
+
+    def _handle_signal(self, signum: int, frame: object) -> None:
+        logger.info(
+            "shutdown requested; finishing the current job",
+            extra={"worker_id": self.worker_id, "signal": signum},
+        )
+        self._stop.set()

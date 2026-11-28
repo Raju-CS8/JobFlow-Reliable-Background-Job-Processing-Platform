@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+
 import httpx
 
 
@@ -70,7 +71,8 @@ def wait_for_completion(job_ids, timeout_seconds=600):
     
     while remaining_jobs:
         if time.time() - start_time > timeout_seconds:
-            print(f"Timeout! Only {len(job_ids) - len(remaining_jobs)}/{len(job_ids)} jobs completed")
+            done = len(job_ids) - len(remaining_jobs)
+            print(f"Timeout! Only {done}/{len(job_ids)} jobs completed")
             return len(job_ids) - len(remaining_jobs)
         
         try:
@@ -93,7 +95,7 @@ def wait_for_completion(job_ids, timeout_seconds=600):
     return len(job_ids)
 
 
-def run_benchmark(num_jobs=200):
+def run_benchmark(num_jobs=500):
     """Run the complete benchmark."""
     print(f"\n{'='*60}")
     print(f"JobFlow Benchmark - {num_jobs} jobs")
@@ -126,7 +128,7 @@ def run_benchmark(num_jobs=200):
     jobs_per_second = completed / process_time if process_time > 0 else 0
     
     print(f"{'='*60}")
-    print(f"RESULTS")
+    print("RESULTS")
     print(f"{'='*60}")
     print(f"Total Jobs Submitted: {len(job_ids)}")
     print(f"Total Completed:      {completed}")
