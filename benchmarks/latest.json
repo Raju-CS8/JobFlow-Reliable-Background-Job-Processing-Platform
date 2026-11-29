@@ -1,0 +1,219 @@
+{
+  "environment": {
+    "date_utc": "2026-11-29T06:16:58+00:00",
+    "python": "3.10.10",
+    "os": "Windows 10",
+    "cpu_count": 4,
+    "postgres": "18.1",
+    "database_on_same_machine": true,
+    "worker_poll_interval_s": 0.02
+  },
+  "settings": {
+    "jobs": 120,
+    "work_ms": 200.0,
+    "workers": [
+      1,
+      2,
+      4
+    ],
+    "repeat": 5,
+    "overhead_jobs": 2000,
+    "overhead_workers": [
+      1,
+      4
+    ],
+    "skip_overhead": true,
+    "output": "C:\\Users\\Admin\\Desktop\\CIFAR10_Autoencoder\\JobFlow-main\\benchmarks\\latest.json"
+  },
+  "scaling": [
+    {
+      "workers": 1,
+      "jobs_per_s_median": 4.488140817213396,
+      "jobs_per_s_min": 4.476695387030275,
+      "jobs_per_s_max": 4.508157906195077,
+      "p50_ms": 217.19349999999997,
+      "p95_ms": 221.19605,
+      "duplicates": 0,
+      "runs": 5,
+      "speedup": 1.0,
+      "efficiency": 1.0
+    },
+    {
+      "workers": 2,
+      "jobs_per_s_median": 8.836962894918349,
+      "jobs_per_s_min": 8.767658795452274,
+      "jobs_per_s_max": 8.886897565545498,
+      "p50_ms": 218.325,
+      "p95_ms": 227.71455,
+      "duplicates": 0,
+      "runs": 5,
+      "speedup": 1.968958474080378,
+      "efficiency": 0.984479237040189
+    },
+    {
+      "workers": 4,
+      "jobs_per_s_median": 17.43192831991075,
+      "jobs_per_s_min": 17.235975732895234,
+      "jobs_per_s_max": 17.641659956710306,
+      "p50_ms": 219.0145,
+      "p95_ms": 236.54065,
+      "duplicates": 0,
+      "runs": 5,
+      "speedup": 3.8839976350683916,
+      "efficiency": 0.9709994087670979
+    }
+  ],
+  "overhead": [],
+  "raw_runs": [
+    {
+      "workers": 1,
+      "jobs": 120,
+      "window_s": 26.737129,
+      "jobs_per_s": 4.488140817213396,
+      "p50_ms": 215.3685,
+      "p95_ms": 223.4157,
+      "workers_used": 1,
+      "duplicate_or_abnormal": 0
+    },
+    {
+      "workers": 1,
+      "jobs": 120,
+      "window_s": 26.639796,
+      "jobs_per_s": 4.5045389987220625,
+      "p50_ms": 214.9125,
+      "p95_ms": 224.9291,
+      "workers_used": 1,
+      "duplicate_or_abnormal": 0
+    },
+    {
+      "workers": 1,
+      "jobs": 120,
+      "window_s": 26.618411,
+      "jobs_per_s": 4.508157906195077,
+      "p50_ms": 217.19349999999997,
+      "p95_ms": 221.19605,
+      "workers_used": 1,
+      "duplicate_or_abnormal": 0
+    },
+    {
+      "workers": 1,
+      "jobs": 120,
+      "window_s": 26.777667,
+      "jobs_per_s": 4.481346339843571,
+      "p50_ms": 218.21,
+      "p95_ms": 220.6553,
+      "workers_used": 1,
+      "duplicate_or_abnormal": 0
+    },
+    {
+      "workers": 1,
+      "jobs": 120,
+      "window_s": 26.805487,
+      "jobs_per_s": 4.476695387030275,
+      "p50_ms": 218.2095,
+      "p95_ms": 220.72,
+      "workers_used": 1,
+      "duplicate_or_abnormal": 0
+    },
+    {
+      "workers": 2,
+      "jobs": 120,
+      "window_s": 13.586493,
+      "jobs_per_s": 8.832301315725847,
+      "p50_ms": 218.70149999999998,
+      "p95_ms": 228.77609999999999,
+      "workers_used": 2,
+      "duplicate_or_abnormal": 0
+    },
+    {
+      "workers": 2,
+      "jobs": 120,
+      "window_s": 13.686664,
+      "jobs_per_s": 8.767658795452274,
+      "p50_ms": 219.7875,
+      "p95_ms": 227.71455,
+      "workers_used": 2,
+      "duplicate_or_abnormal": 0
+    },
+    {
+      "workers": 2,
+      "jobs": 120,
+      "window_s": 13.510838,
+      "jobs_per_s": 8.881758481598254,
+      "p50_ms": 217.707,
+      "p95_ms": 226.51180000000002,
+      "workers_used": 2,
+      "duplicate_or_abnormal": 0
+    },
+    {
+      "workers": 2,
+      "jobs": 120,
+      "window_s": 13.503025,
+      "jobs_per_s": 8.886897565545498,
+      "p50_ms": 218.325,
+      "p95_ms": 227.79005,
+      "workers_used": 2,
+      "duplicate_or_abnormal": 0
+    },
+    {
+      "workers": 2,
+      "jobs": 120,
+      "window_s": 13.579326,
+      "jobs_per_s": 8.836962894918349,
+      "p50_ms": 218.233,
+      "p95_ms": 227.333,
+      "workers_used": 2,
+      "duplicate_or_abnormal": 0
+    },
+    {
+      "workers": 4,
+      "jobs": 120,
+      "window_s": 6.924106,
+      "jobs_per_s": 17.33075721255567,
+      "p50_ms": 219.049,
+      "p95_ms": 242.44004999999999,
+      "workers_used": 4,
+      "duplicate_or_abnormal": 0
+    },
+    {
+      "workers": 4,
+      "jobs": 120,
+      "window_s": 6.962182,
+      "jobs_per_s": 17.235975732895234,
+      "p50_ms": 220.58849999999998,
+      "p95_ms": 240.34314999999998,
+      "workers_used": 4,
+      "duplicate_or_abnormal": 0
+    },
+    {
+      "workers": 4,
+      "jobs": 120,
+      "window_s": 6.88392,
+      "jobs_per_s": 17.43192831991075,
+      "p50_ms": 219.0145,
+      "p95_ms": 236.54065,
+      "workers_used": 4,
+      "duplicate_or_abnormal": 0
+    },
+    {
+      "workers": 4,
+      "jobs": 120,
+      "window_s": 6.802081,
+      "jobs_per_s": 17.641659956710306,
+      "p50_ms": 217.429,
+      "p95_ms": 236.4638,
+      "workers_used": 4,
+      "duplicate_or_abnormal": 0
+    },
+    {
+      "workers": 4,
+      "jobs": 120,
+      "window_s": 6.812835,
+      "jobs_per_s": 17.613812751960086,
+      "p50_ms": 218.0175,
+      "p95_ms": 236.00815,
+      "workers_used": 4,
+      "duplicate_or_abnormal": 0
+    }
+  ]
+}
