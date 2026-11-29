@@ -179,3 +179,21 @@ def test_hung_job_stops_renewing_its_lease_and_is_fenced_after_recovery(repo, re
     assert outcome is ExecutionOutcome.DISCARDED
     assert job_row(job.id)["status"] == "RETRYING"
     assert attempt_rows(job.id)[0]["status"] == "ABANDONED"
+
+
+def test_attempt_that_overruns_the_time_limit_is_not_saved_as_success(repo, registry):
+    """A late result from a timed-out attempt must be treated as a failure, not as success."""
+
+    def slow(payload, context):
+        time.sleep(0.9)
+        return {"looks": "successful"}
+
+    registry.register(make_processor("slow", slow))
+    job = add_job(repo, job_type="slow", payload={}, max_attempts=3)
+    executor = make_executor(repo, registry, lease=5.0, heartbeat=0.1, timeout=0.3)
+    outcome = executor.execute(repo.claim_next("w1", 5.0))
+
+    assert outcome is ExecutionOutcome.RETRY_SCHEDULED
+    row = job_row(job.id)
+    assert row["status"] == "RETRYING" and row["result"] is None
+    assert "time limit" in row["error"]
