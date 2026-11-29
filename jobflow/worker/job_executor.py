@@ -87,6 +87,14 @@ class JobExecutor:
         if heartbeat.lease_lost.is_set():
             logger.warning("discarding result: lease was lost", extra=log_extra)
             return ExecutionOutcome.DISCARDED
+        if heartbeat.timed_out.is_set():
+            # We stopped renewing the lease because the job overran its time limit, so a
+            # result that arrives now is not trusted, even if it looks successful.
+            logger.warning("attempt exceeded its time limit", extra=log_extra)
+            outcome = _Failure(
+                f"Exceeded the job time limit of {self._config.job_timeout_seconds:g}s",
+                permanent=False,
+            )
         try:
             return self._persist(job, outcome, log_extra)
         except Exception:
