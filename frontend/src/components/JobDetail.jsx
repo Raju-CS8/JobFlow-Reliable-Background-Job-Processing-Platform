@@ -95,7 +95,7 @@ function JobDetail({ job, onBack }) {
           <div className="detail-grid">
             <div className="detail-item">
               <label>Current Attempt</label>
-              <p>{job.attempt_count + 1} of {job.max_attempts}</p>
+              <p>{job.attempt_count} of {job.max_attempts}</p>
             </div>
             {job.next_attempt_at && (
               <div className="detail-item">
