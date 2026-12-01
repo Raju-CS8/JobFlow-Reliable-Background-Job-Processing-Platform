@@ -1,4 +1,4 @@
-# JobFlow: reliable background job processing on PostgreSQL
+**# JobFlow: reliable background job processing on PostgreSQL
 
 JobFlow is a job queue. Clients submit jobs over a REST API, the jobs are stored in PostgreSQL,
 and independent worker processes claim and run them. It is built to stay correct when workers
@@ -161,4 +161,4 @@ jobflow/worker/       worker loop, executor, lease heartbeat
 jobflow/processors/   job types and registry
 jobflow/api/          FastAPI routes and schemas
 alembic/              migrations      tests/   test suite      benchmark.py   benchmark
-```
+```**
